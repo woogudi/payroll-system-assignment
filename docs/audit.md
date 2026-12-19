@@ -6,6 +6,105 @@ Reviewed baseline `5728a78` against **Database Project Verification Checklist (1
 
 Static review only. No app session, live MySQL checks, data changes or export tests. SQL references are to the nearby untracked `payroll_tracker_final.sql`, not proof of the installed schema. Its opening statements drop the database. Do not use it against existing data. No ERD was found in the baseline. All proposed changes below await a decision.
 
+## Visual walkthrough
+
+The left path shows a possible outcome inferred from the code. The right path shows a proposed change. These are illustrative scenarios, not live test results. The full severity table and all 32 checks follow the diagrams.
+
+### High H1 - Who can access salaries?
+
+```mermaid
+flowchart TD
+    S["A visitor selects HR Staff"]
+    S -->|Current| A["Only Admin signup requires approval"]
+    A --> B["New HR user can log in"]
+    B --> C["New user can view and edit salaries"]
+    S -->|Proposed| D["Require approval for HR access"]
+    D --> E["Check permissions on each action"]
+    E --> F["Unapproved users cannot access payroll"]
+    style C fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    style F fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
+**Evidence** - `main.py:127-152, 214-220` checks approval for Admin registration. `dashboard.py:201-250` restricts the Delete button but leaves Update enabled.
+
+**Acceptance test** - Try to view an employee and change a salary before approval. Both actions should be denied.
+
+### High H2 - Whose payroll records are created?
+
+```mermaid
+flowchart TD
+    S["Select Finance and all employees"]
+    S -->|Current| A["Generation receives no department"]
+    A --> B["Payroll can be written for other teams"]
+    B --> C["Finance report hides those extra writes"]
+    S -->|Proposed| D["Preview the eligible Finance employees"]
+    D --> E["Use one scope for writes and reports"]
+    E --> F["Only Finance records are created"]
+    style C fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    style F fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
+**Evidence** - `report.py:189-204` passes the month and employee ID to generation. The department filter enters the full report query at `report.py:287-296`.
+
+**Acceptance test** - With one eligible employee each in Finance and IT, generate Finance payroll. Verify one Finance insert, zero IT inserts and one exported row.
+
+### High H3 - Can a payroll run finish halfway?
+
+```mermaid
+flowchart TD
+    S["Run payroll for three employees"]
+    S -->|Current| A["First employee is committed"]
+    A --> B["Second has no matching tax bracket"]
+    B --> C["Third is paid while the second is skipped"]
+    S -->|Proposed| D["Validate the entire batch before saving"]
+    D --> E["List missing brackets and pause the run"]
+    E --> F["After correction, save all rows together"]
+    style C fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    style F fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
+**Evidence** - `report.py:74-95` skips an unmatched bracket and inserts each valid row. `main.py:23-34` commits each write. The example assumes the third row succeeds.
+
+**Acceptance test** - Introduce a bracket gap and confirm no rows are saved under the proposed all-or-nothing policy. Correct it and retry. A repeat run should create no duplicates.
+
+### High H4 - Two people decide the same leave request
+
+```mermaid
+flowchart TD
+    S["Both reviewers see Pending"]
+    S -->|Current| A["Approval deducts two days"]
+    A --> B["Rejection checks only the request ID"]
+    B --> C["Rejected request still costs two days"]
+    S -->|Proposed| D["Require Pending for both writes"]
+    D --> E["Only the first decision succeeds"]
+    E --> F["Second reviewer sees the final decision"]
+    style C fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    style F fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
+**Evidence** - `leave.py:151-178` reads the status first. Approval checks Pending again during the update. Rejection does not.
+
+**Acceptance test** - Start with 14 days. Two concurrent decisions should end with either Approved and 12 days or Rejected and 14 days.
+
+### Medium M4 - Can a hidden employee still be edited?
+
+```mermaid
+flowchart TD
+    S["Select Alex, then search for Sam"]
+    S -->|Current| A["The list refreshes but keeps the selection"]
+    A --> B["The form still targets Alex"]
+    B --> C["An edit may affect the hidden employee"]
+    S -->|Proposed| D["Clear selection when Alex disappears"]
+    D --> E["Disable edits until a row is selected"]
+    E --> F["Show the target name and ID before saving"]
+    style C fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    style F fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
+**Evidence** - `dashboard.py:129-155` rebuilds the list. Update and Delete use the stored ID at `dashboard.py:211-236`.
+
+**Acceptance test** - Filter Alex out of the list. Verify that Update and Delete stay disabled until a visible employee is selected.
+
 ## Findings by severity
 
 High means unauthorized access, wrong payroll or inconsistent records. Medium means a plausible workflow error, privacy exposure or missing assessment evidence. Low means usability or presentation friction. The scenarios below are verification steps, not completed tests.
