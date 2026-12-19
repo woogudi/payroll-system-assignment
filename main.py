@@ -53,11 +53,25 @@ def create_admin(username, password):
             f"Username needs 3+ characters, password must be more than {MIN_PASSWORD_LEN} characters.",
         )
         return False
-    run_query(
-        "INSERT INTO users (username, password_hash, role) "
-        "VALUES (%s, %s, 'Admin')",
-        (username, hash_password(password)),
-    )
+    # Serialize first-run windows, including those on different computers.
+    conn = mysql.connector.connect(**DB_CONFIG)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT GET_LOCK('payroll_tracker.first_admin', 5)")
+        if cur.fetchone()[0] != 1:
+            raise mysql.connector.Error("Account setup is busy. Please retry.")
+        cur.execute("SELECT user_id FROM users LIMIT 1")
+        if cur.fetchone():
+            messagebox.showwarning("Setup complete", "An account already exists. Please log in.")
+            return False
+        cur.execute(
+            "INSERT INTO users (username, password_hash, role) "
+            "VALUES (%s, %s, 'Admin')",
+            (username, hash_password(password)),
+        )
+        conn.commit()
+    finally:
+        conn.close()  # Closing the dedicated connection releases the named lock.
     messagebox.showinfo("Saved", "Admin account created. Please log in.")
     return True
 
@@ -99,69 +113,90 @@ def login(username, password):
     return None, f"Invalid username or password. {MAX_ATTEMPTS - attempts} left."
 
 
+def require_access(user, admin_only=False):
+    allowed = ("Admin",) if admin_only else ("Admin", "HR Staff")
+    if user and user.get("role") in allowed:
+        rows = run_query(
+            "SELECT role FROM users WHERE user_id = %s", (user["user_id"],), True
+        )
+        if rows and rows[0]["role"] == user["role"]:
+            return
+    raise mysql.connector.Error("Access denied. Please sign in with an authorized account.")
+
+
+def provision_account(user, username, password, role):
+    require_access(user, admin_only=True)
+    username = username.strip()
+    if role not in ("HR Staff", "Admin"):
+        raise ValueError("Choose HR Staff or Admin.")
+    if not 3 <= len(username) <= 50 or len(password) <= MIN_PASSWORD_LEN:
+        raise ValueError("Use 3-50 characters for the username and at least 9 for the password.")
+    run_query(
+        "INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s)",
+        (username, hash_password(password), role),
+    )
+
+
 def show_dashboard(app, user):
     import dashboard
 
-    dashboard.open_dashboard(app, user, run_query, lambda: show_login(app))
+    def authorized_query(sql, values=(), fetch=False):
+        require_access(user, admin_only=sql.lstrip().upper().startswith("DELETE"))
+        return run_query(sql, values, fetch)
+
+    def manage_accounts():
+        try:
+            require_access(user, admin_only=True)
+        except mysql.connector.Error as e:
+            messagebox.showerror("Access denied", str(e))
+            return
+        show_register(app, user)
+
+    dashboard.open_dashboard(
+        app, user, authorized_query, lambda: show_login(app), manage_accounts
+    )
 
 
-def show_register(app):
+def show_register(app, user):
     for widget in app.winfo_children():
         widget.destroy()
-    app.geometry("500x520")
+    app.geometry("500x440")
 
     def entry(text, hidden=""):
-        box = ctk.CTkEntry(app, placeholder_text=text, show=hidden, width=260)
+        box = ctk.CTkEntry(app, placeholder_text=text, show=hidden, width=320)
         box.pack(pady=5)
         return box
 
     def back():
-        app.geometry("500x400")
-        show_login(app)
+        show_dashboard(app, user)
 
-    ctk.CTkLabel(app, text="Register account", font=("Arial", 20, "bold")).pack(
+    ctk.CTkLabel(app, text="Create staff account", font=("Arial", 20, "bold")).pack(
         pady=15
     )
+    ctk.CTkLabel(app, text="Admin access only  |  Choose a role for the new account").pack(pady=4)
     name = entry("New username")
     password = entry("New password (more than 8 characters)", "*")
-    role = ctk.CTkOptionMenu(app, values=["HR Staff", "Admin"], width=260)
+    role = ctk.CTkOptionMenu(app, values=["HR Staff", "Admin"], width=320)
     role.pack(pady=5)
-    ctk.CTkLabel(app, text="For Admin only: existing admin approval").pack()
-    boss = entry("Admin username")
-    boss_password = entry("Admin password", "*")
+    role.set("HR Staff")
 
     def save():
-        username = name.get().strip()
-        if not 3 <= len(username) <= 50 or len(password.get()) <= MIN_PASSWORD_LEN:
-            messagebox.showwarning(
-                "Check input",
-                f"Username: 3-50 characters, password: more than {MIN_PASSWORD_LEN} characters.",
-            )
-            return
         try:
-            if role.get() == "Admin":
-                admin, error = login(boss.get().strip(), boss_password.get())
-                if not admin or admin["role"] != "Admin":
-                    messagebox.showerror(
-                        "Not approved", error or "That user is not an admin."
-                    )
-                    return
-            run_query(
-                "INSERT INTO users (username, password_hash, role) "
-                "VALUES (%s, %s, %s)",
-                (username, hash_password(password.get()), role.get()),
-            )
+            provision_account(user, name.get(), password.get(), role.get())
+        except ValueError as e:
+            messagebox.showwarning("Check input", str(e))
+            return
         except mysql.connector.IntegrityError:
             messagebox.showwarning("Duplicate", "Username already exists.")
             return
         except mysql.connector.Error as e:
             messagebox.showerror("Database error", str(e))
             return
-        messagebox.showinfo("Saved", "Account created. Please log in.")
+        messagebox.showinfo("Saved", "Account created. The new user can now sign in.")
         back()
 
-    ctk.CTkButton(app, text="Register", width=260, command=save).pack(pady=8)
-    ctk.CTkButton(app, text="Back to login", width=260, command=back).pack()
+    ctk.CTkButton(app, text="Create account", width=320, command=save).pack(pady=8)
+    ctk.CTkButton(app, text="Back to dashboard", fg_color="transparent", text_color="#22568a", width=320, command=back).pack()
 
 
 def show_login(app):
@@ -192,7 +227,7 @@ def show_login(app):
             return
         try:
             if first_run:
-                if create_admin(username, password):
+                if create_admin(username, password) or run_query("SELECT user_id FROM users LIMIT 1", fetch=True):
                     show_login(app)
                 return
             user, error = login(username, password)
@@ -212,13 +247,6 @@ def show_login(app):
         command=submit,
     ).pack(pady=(6, 25))
     pass_entry.bind("<Return>", submit)
-    if not first_run:
-        ctk.CTkButton(
-            frame,
-            text="Register new account",
-            width=240,
-            command=lambda: show_register(app),
-        ).pack(pady=(0, 20))
 
 
 def main():

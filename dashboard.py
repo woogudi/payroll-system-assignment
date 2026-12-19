@@ -43,7 +43,7 @@ def save_local(run_query):
     return out_path
 
 
-def open_dashboard(app, user, run_query, logout):
+def open_dashboard(app, user, run_query, logout, manage_accounts):
     for widget in app.winfo_children():
         widget.destroy()
     app.geometry("900x600")
@@ -222,6 +222,8 @@ def open_dashboard(app, user, run_query, logout):
             )
 
     def delete():
+        if user["role"] != "Admin":
+            return
         if selected["id"] is None:
             messagebox.showwarning("Select", "Select an employee first.")
             return
@@ -248,6 +250,11 @@ def open_dashboard(app, user, run_query, logout):
             button.configure(fg_color="#b3261e", hover_color="#8c1d18")
             if user["role"] != "Admin":
                 button.configure(state="disabled")
+
+    if user["role"] == "Admin":
+        ctk.CTkButton(
+            form, text="Create staff account", command=manage_accounts, width=220
+        ).pack(pady=6)
 
     search_entry.bind("<KeyRelease>", refresh)
     filter_menu.configure(command=refresh)
