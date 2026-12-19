@@ -8,11 +8,12 @@ from tkinter import messagebox
 import customtkinter as ctk
 import mysql.connector
 
+password_file = Path(os.getenv("LOCALAPPDATA", Path.home())) / "PayrollTracker" / "app-password"
 DB_CONFIG = {
     "host": "localhost",
-    "user": "root",
+    "user": os.getenv("PAYROLL_DB_USER", "payroll_app"),
     "password": os.getenv("PAYROLL_DB_PASSWORD") if "PAYROLL_DB_PASSWORD" in os.environ
-    else Path(__file__).with_name(".payroll-password").read_text(encoding="utf8").rstrip("\r\n"),
+    else (password_file.read_text(encoding="utf8").rstrip("\r\n") if password_file.exists() else None),
     "database": "payroll_tracker",
 }
 MAX_ATTEMPTS = 3
@@ -20,17 +21,34 @@ LOCK_MINUTES = 5
 MIN_PASSWORD_LEN = 8
 
 
-def run_query(sql, values=(), fetch=False):
-    """Run one parameterised query (protects against SQL injection)."""
-    conn = mysql.connector.connect(**DB_CONFIG)
+def transaction(action, lock=None):
+    """Execute one work unit. A named lock serializes competing desktop clients."""
+    if DB_CONFIG["password"] is None:
+        raise mysql.connector.Error("Set PAYROLL_DB_USER and PAYROLL_DB_PASSWORD before signing in.")
+    conn = mysql.connector.connect(**DB_CONFIG, connection_timeout=5)
     try:
         cur = conn.cursor(dictionary=True)
-        cur.execute(sql, values)
-        if fetch:
-            return cur.fetchall()
+
+        def query(sql, values=(), fetch=False):
+            cur.execute(sql, values)
+            return cur.fetchall() if fetch else cur.rowcount
+
+        if lock:
+            acquired = query("SELECT GET_LOCK(%s, 5) AS acquired", (lock,), True)
+            if acquired[0]["acquired"] != 1:
+                raise mysql.connector.Error("Another save is in progress. Please retry.")
+        result = action(query)
         conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
+
+
+def run_query(sql, values=(), fetch=False):
+    return transaction(lambda query: query(sql, values, fetch))
 
 
 def hash_password(password, salt=None):
@@ -143,6 +161,12 @@ def show_dashboard(app, user):
     def authorized_query(sql, values=(), fetch=False):
         require_access(user, admin_only=sql.lstrip().upper().startswith("DELETE"))
         return run_query(sql, values, fetch)
+
+    def authorized_transaction(action, lock=None, admin_only=False):
+        require_access(user, admin_only)
+        return transaction(action, lock)
+
+    authorized_query.transaction = authorized_transaction
 
     def manage_accounts():
         try:

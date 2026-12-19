@@ -50,49 +50,57 @@ def calculate_pay(base_salary, overtime_hours, brackets):
     return None
 
 
-def generate_payroll(run_query, month, emp_id=None):
-    """Create payroll for employees who do not have it for this month yet.
-    Returns how many payroll records were created.
-    If emp_id is given, only that employee is processed."""
-    start = datetime.strptime(month, "%Y-%m").date()
-    next_year = start.year + (1 if start.month == 12 else 0)
-    next_month = 1 if start.month == 12 else start.month + 1
-    end = date(next_year, next_month, 1)
-    brackets = run_query("SELECT * FROM tax_bracket", fetch=True)
-    staff = run_query(
-        "SELECT e.emp_id, e.base_salary, "
-        "COALESCE(SUM(a.overtime_hours), 0) AS ot "
-        "FROM employee e LEFT JOIN attendance_log a ON a.emp_id = e.emp_id "
-        "AND a.log_date >= %s AND a.log_date < %s "
-        "WHERE NOT EXISTS (SELECT 1 FROM payroll p WHERE p.emp_id = e.emp_id "
-        "AND p.pay_month = %s) AND (%s IS NULL OR e.emp_id = %s) "
-        "GROUP BY e.emp_id, e.base_salary",
-        (start, end, month, emp_id, emp_id),
-        True,
+def generate_payroll(run_query, month, emp_id=None, department="All"):
+    return run_query.transaction(
+        lambda query: create_batch(query, month, emp_id, department),
+        "payroll_tracker.payroll",
     )
-    created = 0
+
+
+def create_batch(query, month, emp_id, department):
+    start = datetime.strptime(month, "%Y-%m").date()
+    if start.year == 9999 or start.strftime("%Y-%m") != month:
+        raise ValueError("Use a valid payroll month before year 9999.")
+    end = date(start.year + (start.month == 12), start.month % 12 + 1, 1)
+    brackets = query("SELECT * FROM tax_bracket ORDER BY min_income", fetch=True)
+    for i, bracket in enumerate(brackets):
+        if (bracket["min_income"] > bracket["max_income"]
+                or not 0 <= bracket["tax_rate"] <= 100
+                or (i and brackets[i-1]["max_income"] >= bracket["min_income"])):
+            raise ValueError("Invalid or overlapping tax brackets. No payroll saved.")
+    staff = query(
+        "SELECT e.emp_id, e.base_salary, p.payroll_id, p.overtime_pay, "
+        "p.base_salary AS saved_base, p.tax_deduction, "
+        "(SELECT COALESCE(SUM(a.overtime_hours), 0) FROM attendance_log a "
+        "WHERE a.emp_id=e.emp_id AND a.log_date >= %s AND a.log_date < %s) AS ot "
+        "FROM employee e JOIN department d ON d.dept_id=e.dept_id "
+        "LEFT JOIN payroll p ON p.emp_id=e.emp_id AND p.pay_month=%s "
+        "WHERE (%s IS NULL OR e.emp_id=%s) AND (%s='All' OR d.dept_name=%s) "
+        "ORDER BY e.emp_id FOR UPDATE OF e",
+        (start, end, month, emp_id, emp_id, department, department), True,
+    )
+    if not staff:
+        raise ValueError("No employees match these filters.")
+    pending, missing, changed = [], [], []
     for person in staff:
         result = calculate_pay(person["base_salary"], person["ot"], brackets)
-        if result is None:
-            continue
-        tax_id, overtime_pay, gross, tax, net = result
-        run_query(
-            "INSERT INTO payroll (emp_id, tax_id, pay_month, base_salary, "
-            "overtime_pay, gross_salary, tax_deduction, net_salary) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-            (
-                person["emp_id"],
-                tax_id,
-                month,
-                person["base_salary"],
-                overtime_pay,
-                gross,
-                tax,
-                net,
-            ),
-        )
-        created += 1
-    return created
+        if person["payroll_id"] is not None:
+            if (not result or person["saved_base"] != person["base_salary"]
+                    or person["overtime_pay"] != result[1] or person["tax_deduction"] != result[3]):
+                changed.append(str(person["emp_id"]))
+        elif result is None:
+            missing.append(str(person["emp_id"]))
+        else:
+            tax_id, overtime, gross, tax, net = result
+            pending.append((person["emp_id"], tax_id, month, person["base_salary"],
+                            overtime, gross, tax, net))
+    if missing:
+        raise ValueError("Nothing saved. No tax bracket for employee IDs " + ", ".join(missing))
+    for row in pending:
+        query("INSERT INTO payroll (emp_id, tax_id, pay_month, base_salary, "
+              "overtime_pay, gross_salary, tax_deduction, net_salary) "
+              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", row)
+    return len(pending), len(staff) - len(pending), changed
 
 
 def fetch_employee_snapshot(run_query, emp_id=None, dept_filter="All"):
@@ -122,6 +130,42 @@ def fetch_employee_snapshot(run_query, emp_id=None, dept_filter="All"):
             "" if r.get("leave_balance") is None else r.get("leave_balance"),
         ])
     return rows
+
+
+def write_pdf(path, month, meta, rows):
+    from xml.sax.saxutils import escape
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, Spacer
+
+    styles = getSampleStyleSheet()
+    doc = SimpleDocTemplate(path, pagesize=landscape(A4), leftMargin=30, rightMargin=30,
+                            topMargin=32, bottomMargin=32)
+    story = [Paragraph(f"Payroll report {escape(month)}", styles["Title"])]
+    for line in meta[1:]:
+        story.append(Paragraph(escape(line), styles["Normal"]))
+    groups = []
+    for row in rows:
+        if not row:
+            continue
+        if len(row) == 2 and row[0] == "SECTION":
+            groups.append((row[1], []))
+        else:
+            if not groups:
+                groups.append(("Payslip", []))
+            groups[-1][1].append(row)
+    for title, group in groups:
+        if not group:
+            continue
+        story.extend([Spacer(1, 12), Paragraph(title, styles["Heading2"])])
+        widths = [148, 116, 83, 83, 83, 65, 83, 83] if len(group[0]) == 8 else [200, 90, 165, 165]
+        cells = [[Paragraph(escape(str(cell)), styles["BodyText"]) for cell in row]
+                 for row in group]
+        story.append(Table(cells, colWidths=widths, repeatRows=1, hAlign="LEFT",
+                           style=[("GRID", (0, 0), (-1, -1), 0.4, "#bac7d5"),
+                                  ("BACKGROUND", (0, 0), (-1, 0), "#dbeafe"),
+                                  ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    doc.build(story)
 
 
 def open_report(app, run_query):
@@ -176,6 +220,8 @@ def open_report(app, run_query):
         ]
 
     def show(generate=False):
+        shown["export_rows"] = []
+        output.delete("1.0", "end")
         month = month_entry.get().strip()
         try:
             if datetime.strptime(month, "%Y-%m").strftime("%Y-%m") != month:
@@ -192,17 +238,22 @@ def open_report(app, run_query):
 
         try:
             if generate:
-                count = generate_payroll(run_query, month, emp_id)
-                messagebox.showinfo(
-                    "Payroll",
-                    f"Payroll created for {count} employee(s).",
-                    parent=win,
-                )
+                if not messagebox.askyesno(
+                    "Confirm payroll", f"Generate missing payroll for {month}?\n"
+                    f"Department: {dept_filter}\nEmployee: {emp_label}\n"
+                    "Existing payroll stays unchanged.", parent=win
+                ):
+                    return
+                created, existing, changed = generate_payroll(run_query, month, emp_id, dept_filter)
+                summary = f"Created: {created}    Already saved: {existing}"
+                if changed:
+                    summary += "\nCurrent inputs differ. Review saved payroll for IDs " + ", ".join(changed)
+                messagebox.showinfo("Payroll", summary, parent=win)
             if emp_id:
                 show_person(month, emp_id, emp_label, dept_filter)
             else:
                 show_full_report(month, dept_filter, emp_label)
-        except mysql.connector.Error as e:
+        except (ValueError, mysql.connector.Error) as e:
             messagebox.showerror("Database error", str(e), parent=win)
 
     def show_person(month, emp_id, emp_label, dept_filter):
@@ -212,8 +263,9 @@ def open_report(app, run_query):
             "FROM payroll p JOIN employee e ON e.emp_id = p.emp_id "
             "JOIN department d ON d.dept_id = e.dept_id "
             "JOIN tax_bracket t ON t.tax_id = p.tax_id "
-            "WHERE p.emp_id = %s AND p.pay_month = %s",
-            (emp_id, month),
+            "WHERE p.emp_id = %s AND p.pay_month = %s "
+            "AND (%s='All' OR d.dept_name=%s)",
+            (emp_id, month, dept_filter, dept_filter),
             True,
         )
         output.delete("1.0", "end")
@@ -417,11 +469,16 @@ def open_report(app, run_query):
         except (OSError, mysql.connector.Error) as e:
             messagebox.showerror("Export failed", str(e), parent=win)
 
+    def current_report():
+        return (shown["month"], shown["dept"], shown["employee"]) == (
+            month_entry.get().strip(), dept_menu.get(), person_menu.get()
+        )
+
     def export_payroll_csv():
         show(generate=False)
-        if not shown["export_rows"]:
+        if not current_report() or not shown["export_rows"]:
             messagebox.showwarning(
-                "Export", "No payroll data to export.", parent=win
+                "Export", "Show the selected payroll before exporting.", parent=win
             )
             return
         month = shown["month"]
@@ -449,9 +506,9 @@ def open_report(app, run_query):
 
     def export_pdf():
         show(generate=False)
-        if not shown["export_rows"]:
+        if not current_report() or not shown["export_rows"]:
             messagebox.showwarning(
-                "Export", "No payroll data to export.", parent=win
+                "Export", "Show the selected payroll before exporting.", parent=win
             )
             return
         month = shown["month"]
@@ -465,28 +522,7 @@ def open_report(app, run_query):
         if not path:
             return
         try:
-            from reportlab.lib.styles import getSampleStyleSheet
-            from reportlab.platypus import (
-                Paragraph,
-                SimpleDocTemplate,
-                Spacer,
-                Table,
-            )
-
-            styles = getSampleStyleSheet()
-            story = [
-                Paragraph(f"Payroll report {month}", styles["Title"]),
-                Spacer(1, 8),
-            ]
-            for line in shown["meta_lines"][1:]:
-                story.append(Paragraph(line, styles["Normal"]))
-            story.append(Spacer(1, 12))
-            grid = Table(
-                shown["export_rows"],
-                style=[("GRID", (0, 0), (-1, -1), 0.5, "grey")],
-            )
-            story.append(grid)
-            SimpleDocTemplate(path).build(story)
+            write_pdf(path, month, shown["meta_lines"], shown["export_rows"])
             messagebox.showinfo(
                 "Saved",
                 f"PDF exported to:\n{os.path.abspath(path)}",

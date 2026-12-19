@@ -5,6 +5,24 @@ import customtkinter as ctk
 import mysql.connector
 
 
+def decide_request(query, number, employee, status):
+    if status == "Approved":
+        return query(
+            "UPDATE leave_request l JOIN employee e ON e.emp_id=l.emp_id "
+            "SET l.status='Approved', e.leave_balance=e.leave_balance "
+            "- (DATEDIFF(l.end_date,l.start_date)+1) "
+            "WHERE l.leave_id=%s AND l.emp_id=%s AND l.status='Pending' "
+            "AND e.leave_balance >= DATEDIFF(l.end_date,l.start_date)+1",
+            (number, employee),
+        )
+    if status != "Rejected":
+        raise ValueError("Invalid leave decision")
+    return query(
+        "UPDATE leave_request SET status='Rejected' "
+        "WHERE leave_id=%s AND emp_id=%s AND status='Pending'", (number, employee)
+    )
+
+
 def open_leave(app, run_query):
     people = {
         f"{r['emp_id']} - {r['name']}": r["emp_id"]
@@ -112,10 +130,10 @@ def open_leave(app, run_query):
     def save_attendance():
         try:
             when, hours = parse(day.get()), float(overtime.get())
-            if not 0 <= hours <= 12:
+            if not 0 <= hours <= 12 or round(hours, 1) != hours:
                 raise ValueError
         except ValueError:
-            return warn("Use YYYY-MM-DD and 0 to 12 overtime hours.")
+            return warn("Use YYYY-MM-DD and 0 to 12 overtime hours (one decimal maximum).")
         run_query(
             "INSERT INTO attendance_log "
             "(emp_id, log_date, status, overtime_hours) "
@@ -150,31 +168,11 @@ def open_leave(app, run_query):
 
     def decide(status):
         number = leave_id.get().strip()
-        key = (number, people[person.get()])
-        find = (
-            "SELECT status FROM leave_request "
-            "WHERE leave_id = %s AND emp_id = %s"
-        )
-        found = run_query(find, key, True) if number.isdecimal() else []
-        if not found or found[0]["status"] != "Pending":
-            return warn("Enter the ID of a Pending request shown below.")
-        if status == "Approved":
-            run_query(
-                "UPDATE leave_request l JOIN employee e ON e.emp_id = l.emp_id "
-                "SET l.status = 'Approved', e.leave_balance = e.leave_balance "
-                "- (DATEDIFF(l.end_date, l.start_date) + 1) "
-                "WHERE l.leave_id = %s AND l.status = 'Pending' AND "
-                "e.leave_balance >= DATEDIFF(l.end_date, l.start_date) + 1",
-                (number,),
-            )
-        else:
-            run_query(
-                "UPDATE leave_request SET status = 'Rejected' "
-                "WHERE leave_id = %s",
-                (number,),
-            )
-        if run_query(find, key, True)[0]["status"] != status:
-            return warn("Not enough leave balance.")
+        if not number.isdecimal():
+            return warn("Enter the pending request ID.")
+        if not decide_request(run_query, number, people[person.get()], status):
+            refresh()
+            return warn("No changes. Check the employee, pending status and leave balance.")
         done(f"Leave {status.lower()}.")
 
     def safely(action):
